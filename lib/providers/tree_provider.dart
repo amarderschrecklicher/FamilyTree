@@ -370,6 +370,362 @@ class TreeProvider extends ChangeNotifier {
     return true;
   }
 
+  // ── Relationship validation ──
+
+  /// Check if [ancestorId] is an ancestor of [memberId]
+  bool isAncestor(String memberId, String ancestorId) {
+    final visited = <String>{};
+    return _isAncestorDfs(memberId, ancestorId, visited);
+  }
+
+  bool _isAncestorDfs(String current, String target, Set<String> visited) {
+    if (visited.contains(current)) return false;
+    visited.add(current);
+    final member = _members[current];
+    if (member == null) return false;
+
+    if (member.fatherId == target || member.motherId == target) return true;
+    if (member.fatherId != null &&
+        _isAncestorDfs(member.fatherId!, target, visited)) return true;
+    if (member.motherId != null &&
+        _isAncestorDfs(member.motherId!, target, visited)) return true;
+    return false;
+  }
+
+  /// Check if [descendantId] is a descendant of [memberId]
+  bool isDescendant(String memberId, String descendantId) {
+    return isAncestor(descendantId, memberId);
+  }
+
+  /// Validate whether a relationship can be created. Returns null if valid,
+  /// or an error message string if invalid.
+  String? validateRelationship({
+    required String sourceId,
+    required String targetId,
+    required String relationshipType, // 'parent', 'child', 'spouse'
+  }) {
+    final source = _members[sourceId];
+    final target = _members[targetId];
+    if (source == null || target == null) return 'Member not found';
+    if (sourceId == targetId) return 'Cannot create relationship with self';
+
+    switch (relationshipType) {
+      case 'parent':
+        // target becomes parent of source
+        if (target.gender == Gender.male && source.fatherId != null) {
+          return '${source.fullName} already has a father';
+        }
+        if (target.gender == Gender.female && source.motherId != null) {
+          return '${source.fullName} already has a mother';
+        }
+        // Prevent circular: target can't already be a descendant of source
+        if (isDescendant(source.id, target.id)) {
+          return '${target.fullName} is already a descendant of ${source.fullName}. This would create a circular relationship';
+        }
+        // target can't be source's spouse
+        if (source.spouseId == target.id) {
+          return '${target.fullName} is already the spouse of ${source.fullName}';
+        }
+        break;
+
+      case 'child':
+        // target becomes child of source
+        if (source.gender == Gender.male && target.fatherId != null) {
+          return '${target.fullName} already has a father';
+        }
+        if (source.gender == Gender.female && target.motherId != null) {
+          return '${target.fullName} already has a mother';
+        }
+        // Prevent circular: source can't already be a descendant of target
+        if (isDescendant(target.id, source.id)) {
+          return '${source.fullName} is already a descendant of ${target.fullName}. This would create a circular relationship';
+        }
+        // source can't be target's spouse
+        if (target.spouseId == source.id) {
+          return '${source.fullName} is already the spouse of ${target.fullName}';
+        }
+        break;
+
+      case 'spouse':
+        if (source.spouseId != null) {
+          return '${source.fullName} already has a spouse';
+        }
+        if (target.spouseId != null) {
+          return '${target.fullName} already has a spouse';
+        }
+        // Can't be spouse of your parent or child
+        if (source.fatherId == target.id || source.motherId == target.id) {
+          return '${target.fullName} is a parent of ${source.fullName}';
+        }
+        if (target.fatherId == source.id || target.motherId == source.id) {
+          return '${source.fullName} is a parent of ${target.fullName}';
+        }
+        // Can't be spouse of ancestor/descendant
+        if (isAncestor(source.id, target.id)) {
+          return '${target.fullName} is an ancestor of ${source.fullName}';
+        }
+        if (isDescendant(source.id, target.id)) {
+          return '${target.fullName} is a descendant of ${source.fullName}';
+        }
+        break;
+    }
+
+    return null; // valid
+  }
+
+  // ── Unlink / change relationships ──
+
+  void unlinkParent(String childId, String parentId) {
+    final child = _members[childId];
+    final parent = _members[parentId];
+    if (child == null || parent == null) return;
+
+    if (child.fatherId == parentId) {
+      child.fatherId = null;
+    }
+    if (child.motherId == parentId) {
+      child.motherId = null;
+    }
+    parent.childrenIds.remove(childId);
+
+    notifyListeners();
+  }
+
+  void unlinkSpouse(String memberId) {
+    final member = _members[memberId];
+    if (member == null || member.spouseId == null) return;
+
+    final spouse = _members[member.spouseId!];
+    if (spouse != null) {
+      spouse.spouseId = null;
+    }
+    member.spouseId = null;
+
+    notifyListeners();
+  }
+
+  void unlinkChild(String parentId, String childId) {
+    unlinkParent(childId, parentId);
+  }
+
+  // ── Relationship path finder ──
+
+  /// Find how two members are related. Returns a list of
+  /// [RelationshipStep] describing the path, or null if not connected.
+  RelationshipPath? findRelationshipPath(String fromId, String toId) {
+    if (fromId == toId) {
+      return RelationshipPath(
+        steps: [],
+        explanation: 'Same person',
+        shortLabel: 'Self',
+      );
+    }
+
+    // BFS through parent/child/spouse links
+    final queue = <_BfsNode>[_BfsNode(fromId, [])];
+    final visited = <String>{fromId};
+
+    while (queue.isNotEmpty) {
+      final current = queue.removeAt(0);
+      final member = _members[current.memberId];
+      if (member == null) continue;
+
+      // Explore neighbors: parents, children, spouse
+      final neighbors = <_BfsEdge>[];
+
+      if (member.fatherId != null) {
+        neighbors.add(_BfsEdge(member.fatherId!, 'father'));
+      }
+      if (member.motherId != null) {
+        neighbors.add(_BfsEdge(member.motherId!, 'mother'));
+      }
+      if (member.spouseId != null) {
+        neighbors.add(_BfsEdge(member.spouseId!, 'spouse'));
+      }
+      for (final childId in member.childrenIds) {
+        final child = _members[childId];
+        if (child != null) {
+          final label = child.gender == Gender.male ? 'son' : 'daughter';
+          neighbors.add(_BfsEdge(childId, label));
+        }
+      }
+
+      for (final edge in neighbors) {
+        if (visited.contains(edge.targetId)) continue;
+        visited.add(edge.targetId);
+
+        final newPath = [...current.path, RelationshipStep(edge.targetId, edge.label)];
+
+        if (edge.targetId == toId) {
+          return _buildRelationshipPath(fromId, toId, newPath);
+        }
+
+        queue.add(_BfsNode(edge.targetId, newPath));
+      }
+    }
+
+    return null; // not connected
+  }
+
+  RelationshipPath _buildRelationshipPath(
+      String fromId, String toId, List<RelationshipStep> steps) {
+    final fromMember = _members[fromId];
+    final toMember = _members[toId];
+    if (fromMember == null || toMember == null) {
+      return RelationshipPath(
+        steps: steps,
+        explanation: 'Related',
+        shortLabel: 'Related',
+      );
+    }
+
+    // Build human-readable explanation
+    final labels = steps.map((s) => s.relation).toList();
+    final shortLabel = _computeShortLabel(labels, toMember.gender);
+    final pathDescription = _buildPathDescription(fromMember, steps);
+
+    return RelationshipPath(
+      steps: steps,
+      explanation: pathDescription,
+      shortLabel: shortLabel,
+    );
+  }
+
+  String _buildPathDescription(Member from, List<RelationshipStep> steps) {
+    if (steps.isEmpty) return 'Same person';
+
+    final parts = <String>[];
+    for (final step in steps) {
+      final stepMember = _members[step.memberId];
+      final name = stepMember?.fullName ?? 'Unknown';
+      parts.add("${step.relation} ($name)");
+    }
+
+    final target = _members[steps.last.memberId];
+    return '${target?.fullName ?? "Unknown"} is ${from.firstName}\'s ${parts.join(" → ")}';
+  }
+
+  String _computeShortLabel(List<String> relations, Gender targetGender) {
+    // Direct relationships
+    if (relations.length == 1) {
+      return relations.first[0].toUpperCase() + relations.first.substring(1);
+    }
+
+    // Common patterns
+    final joined = relations.join(',');
+
+    // Grandparents
+    if (joined == 'father,father' || joined == 'mother,father') {
+      return 'Grandfather (paternal)';
+    }
+    if (joined == 'father,mother' || joined == 'mother,mother') {
+      return 'Grandmother (maternal)';
+    }
+    // More generic grandparent check
+    if (relations.length == 2 &&
+        _isParentLabel(relations[0]) &&
+        _isParentLabel(relations[1])) {
+      return targetGender == Gender.male ? 'Grandfather' : 'Grandmother';
+    }
+
+    // Great-grandparents
+    if (relations.length == 3 && relations.every(_isParentLabel)) {
+      return targetGender == Gender.male
+          ? 'Great-Grandfather'
+          : 'Great-Grandmother';
+    }
+
+    // Grandchildren
+    if (relations.length == 2 && relations.every(_isChildLabel)) {
+      return targetGender == Gender.male ? 'Grandson' : 'Granddaughter';
+    }
+
+    // Great-grandchildren
+    if (relations.length == 3 && relations.every(_isChildLabel)) {
+      return targetGender == Gender.male
+          ? 'Great-Grandson'
+          : 'Great-Granddaughter';
+    }
+
+    // Siblings (share a parent)
+    if (relations.length == 2 &&
+        _isParentLabel(relations[0]) &&
+        _isChildLabel(relations[1])) {
+      return targetGender == Gender.male ? 'Brother' : 'Sister';
+    }
+
+    // Uncle / Aunt (parent's sibling)
+    if (relations.length == 3 &&
+        _isParentLabel(relations[0]) &&
+        _isParentLabel(relations[1]) &&
+        _isChildLabel(relations[2])) {
+      return targetGender == Gender.male ? 'Uncle' : 'Aunt';
+    }
+
+    // Cousin (parent's sibling's child)
+    if (relations.length == 4 &&
+        _isParentLabel(relations[0]) &&
+        _isParentLabel(relations[1]) &&
+        _isChildLabel(relations[2]) &&
+        _isChildLabel(relations[3])) {
+      return 'Cousin';
+    }
+
+    // Nephew / Niece (sibling's child)
+    if (relations.length == 3 &&
+        _isParentLabel(relations[0]) &&
+        _isChildLabel(relations[1]) &&
+        _isChildLabel(relations[2])) {
+      return targetGender == Gender.male ? 'Nephew' : 'Niece';
+    }
+
+    // Spouse's parent = in-law
+    if (relations.length == 2 &&
+        relations[0] == 'spouse' &&
+        _isParentLabel(relations[1])) {
+      return targetGender == Gender.male
+          ? 'Father-in-law'
+          : 'Mother-in-law';
+    }
+
+    // Child's spouse = son/daughter-in-law
+    if (relations.length == 2 &&
+        _isChildLabel(relations[0]) &&
+        relations[1] == 'spouse') {
+      return targetGender == Gender.male
+          ? 'Son-in-law'
+          : 'Daughter-in-law';
+    }
+
+    // Spouse's sibling = brother/sister-in-law
+    if (relations.length == 3 &&
+        relations[0] == 'spouse' &&
+        _isParentLabel(relations[1]) &&
+        _isChildLabel(relations[2])) {
+      return targetGender == Gender.male
+          ? 'Brother-in-law'
+          : 'Sister-in-law';
+    }
+
+    // Sibling's spouse
+    if (relations.length == 3 &&
+        _isParentLabel(relations[0]) &&
+        _isChildLabel(relations[1]) &&
+        relations[2] == 'spouse') {
+      return targetGender == Gender.male
+          ? 'Brother-in-law'
+          : 'Sister-in-law';
+    }
+
+    // Generic: just join with "'s "
+    final readable =
+        relations.map((r) => r[0].toUpperCase() + r.substring(1)).join("'s ");
+    return readable;
+  }
+
+  bool _isParentLabel(String label) => label == 'father' || label == 'mother';
+  bool _isChildLabel(String label) => label == 'son' || label == 'daughter';
+
   // ── Permissions ──
 
   List<TreePermission> getPermissionsForTree(String treeId) {
@@ -506,4 +862,39 @@ class TreeProvider extends ChangeNotifier {
     _focusedMemberId = self.id;
     notifyListeners();
   }
+}
+
+// ── Path finder data classes ──
+
+class RelationshipStep {
+  final String memberId;
+  final String relation; // e.g. 'father', 'mother', 'son', 'daughter', 'spouse'
+
+  RelationshipStep(this.memberId, this.relation);
+}
+
+class RelationshipPath {
+  final List<RelationshipStep> steps;
+  final String explanation;
+  final String shortLabel; // e.g. "Grandfather", "Uncle", "Cousin"
+
+  RelationshipPath({
+    required this.steps,
+    required this.explanation,
+    required this.shortLabel,
+  });
+}
+
+class _BfsNode {
+  final String memberId;
+  final List<RelationshipStep> path;
+
+  _BfsNode(this.memberId, this.path);
+}
+
+class _BfsEdge {
+  final String targetId;
+  final String label;
+
+  _BfsEdge(this.targetId, this.label);
 }
